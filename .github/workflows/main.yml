@@ -1,0 +1,121 @@
+# Bida Pro - tự ghép các phần zip, giải nén và build APK Android.
+# Đặt file này ở đúng đường dẫn:  .github/workflows/build-apk.yaml
+# Tải các phần  BidaPro_vX.Y.Z.zip.001, .002, ...  lên kho (KHÔNG giải nén). Workflow tự chọn bản mới nhất.
+
+name: Build Bida Pro APK
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "**.zip.*"
+      - ".github/workflows/build-apk.yaml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GODOT_VERSION: "4.7.2"
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - name: Lấy mã nguồn
+        uses: actions/checkout@v7
+
+      - name: Ghép các phần zip và giải nén bản mới nhất
+        run: |
+          set -euo pipefail
+          FIRST=$(find . -path ./.git -prune -o -type f -name '*.zip.001' -print \
+                  | awk -F/ '{print $NF "\t" $0}' | sort -V -k1,1 | tail -n 1 | cut -f2)
+          if [ -z "$FIRST" ]; then
+            echo "::error::Không tìm thấy file *.zip.001. Hãy tải lên đủ các phần .001, .002, ..."
+            exit 1
+          fi
+          BASE="${FIRST%.001}"
+          echo "Dùng bộ file: $BASE"
+          ls -l "$BASE".[0-9][0-9][0-9]
+          cat "$BASE".[0-9][0-9][0-9] > "$RUNNER_TEMP/project.zip"
+          if ! unzip -tq "$RUNNER_TEMP/project.zip"; then
+            echo "::error::File zip ghép lại bị thiếu hoặc hỏng. Kiểm tra đã tải đủ mọi phần .001, .002, ... chưa."
+            exit 1
+          fi
+          rm -rf "$RUNNER_TEMP/project"
+          unzip -q "$RUNNER_TEMP/project.zip" -d "$RUNNER_TEMP/project"
+          PROJ=$(dirname "$(find "$RUNNER_TEMP/project" -maxdepth 3 -name project.godot -print -quit)")
+          echo "PROJ=$PROJ" >> "$GITHUB_ENV"
+          VER=$(sed -n 's/^version\/name="\(.*\)"$/\1/p' "$PROJ/export_presets.cfg")
+          echo "APP_VERSION=$VER" >> "$GITHUB_ENV"
+          echo "Phiên bản: $VER"
+
+      - name: Tải Godot và mẫu xuất Android
+        run: |
+          set -euo pipefail
+          URL="https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}-stable"
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 5 --retry-all-errors -o godot.zip "$URL/Godot_v${GODOT_VERSION}-stable_linux.x86_64.zip"
+          unzip -oq godot.zip -d godot
+          curl -fsSL --retry 5 --retry-all-errors -o templates.tpz "$URL/Godot_v${GODOT_VERSION}-stable_export_templates.tpz"
+          TPL="$HOME/.local/share/godot/export_templates/${GODOT_VERSION}.stable"
+          mkdir -p "$TPL"
+          unzip -oq -j templates.tpz templates/version.txt templates/android_debug.apk templates/android_release.apk -d "$TPL"
+          rm -f templates.tpz godot.zip
+          chmod +x "godot/Godot_v${GODOT_VERSION}-stable_linux.x86_64"
+          echo "GODOT=$RUNNER_TEMP/godot/Godot_v${GODOT_VERSION}-stable_linux.x86_64" >> "$GITHUB_ENV"
+
+      - name: Cấu hình Java và Android SDK
+        run: |
+          set -euo pipefail
+          JDK="${JAVA_HOME_17_X64:-$JAVA_HOME}"
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          test -x "$JDK/bin/keytool"
+          test -d "$SDK/platform-tools"
+          MINOR="${GODOT_VERSION%.*}"
+          mkdir -p "$HOME/.config/godot"
+          printf '[gd_resource type="EditorSettings" format=3]\n\n[resource]\nexport/android/java_sdk_path = "%s"\nexport/android/android_sdk_path = "%s"\n' \
+            "$JDK" "$SDK" > "$HOME/.config/godot/editor_settings-${MINOR}.tres"
+          echo "SDK=$SDK" >> "$GITHUB_ENV"
+          echo "JAVA_HOME=$JDK" >> "$GITHUB_ENV"
+
+      - name: Build APK
+        run: |
+          set -euo pipefail
+          "$GODOT" --headless --path "$PROJ" --import
+          # số hiệu bản build luôn tăng dần để cài đè được lên bản cũ
+          sed -i "s/^version\/code=.*/version\/code=$(( $(date +%s) / 60 ))/" "$PROJ/export_presets.cfg"
+          export GODOT_ANDROID_KEYSTORE_RELEASE_PATH="$PROJ/build_keys/bidapro-test.keystore"
+          export GODOT_ANDROID_KEYSTORE_RELEASE_USER="bidapro"
+          export GODOT_ANDROID_KEYSTORE_RELEASE_PASSWORD="android"
+          mkdir -p "$RUNNER_TEMP/out"
+          APK="$RUNNER_TEMP/out/BidaPro-v${APP_VERSION}.apk"
+          "$GODOT" --headless --path "$PROJ" --export-release "Android" "$APK"
+          if [ ! -s "$APK" ]; then
+            echo "::error::Godot không tạo được APK. Mở log của bước này để xem dòng ERROR."
+            exit 1
+          fi
+          SIGNER=$(ls -d "$SDK"/build-tools/* | sort -V | tail -n 1)/apksigner
+          "$SIGNER" verify "$APK"
+          unzip -l "$APK" lib/arm64-v8a/libgodot_android.so > /dev/null
+          ls -lh "$APK"
+          echo "APK=$APK" >> "$GITHUB_ENV"
+
+      - name: Đưa APK lên mục Artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ env.APK }}
+          archive: false
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Hướng dẫn tải
+        run: |
+          {
+            echo "## Build xong Bida Pro v${APP_VERSION}"
+            echo "Kéo xuống mục **Artifacts** ở cuối trang này, bấm vào file \`.apk\` để tải, rồi mở trên điện thoại để cài."
+          } >> "$GITHUB_STEP_SUMMARY"
